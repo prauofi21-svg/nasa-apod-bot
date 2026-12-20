@@ -15,14 +15,22 @@ Daily quota: state_reddit.json remembers how many posts were already sent
 today, so the backup cron run only tops up what is missing instead of
 duplicating posts.
 
-Reddit data sources are tried in order (datacenter IPs are often blocked by
-Reddit's public JSON API, so mirrors are the reliable fallback):
+Reddit data sources are tried in order (Reddit locked down its public
+no-auth surfaces during 2026 — RSS feeds were switched off on 2026-11-13
+and datacenter IPs get 403 on the JSON endpoints — so the later layers
+are the ones that actually keep the channel alive today):
   1. the public JSON endpoints (www/old/api.reddit.com) — live scores
   2. the official OAuth API, if REDDIT_CLIENT_ID/SECRET are set — live scores
-  3. the Arctic-Shift archive mirror (no auth) — scores updated periodically
-  4. the PullPush archive mirror (no auth) — same staleness trade-off
-  5. Reddit's RSS/Atom top-of-day feeds (no auth) — live ranking but no
-     score/comment numbers (stats line suppressed for such posts)
+  3. RedListen (api.redlisten.com) — a Reddit-shaped API mirror, live
+     scores; needs the free REDLISTEN_API_KEY (free tier: 1,000 requests/
+     month; this bot uses ~90)
+  4. the Google News Reddit index (news.google.com/rss) — live, no key,
+     works from any IP; carries today's top/medium posts of each subreddit
+     as indexed by Google News; no scores/comments (stats line suppressed)
+  5. the Arctic-Shift archive mirror (no auth) — scores updated periodically
+  6. the PullPush archive mirror (no auth) — same staleness trade-off
+  7. Reddit's RSS/Atom top-of-day feeds (no auth) — removed by Reddit on
+     2026-11-13, kept for the unlikely case they ever come back
 The whole chain is retried a few times inside one run, and the workflow
 itself runs several times a day (the daily quota makes retries no-ops once
 the day's posts are out).
@@ -59,6 +67,7 @@ Optional environment variables:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html as html_mod
 import json
 import logging
@@ -107,6 +116,18 @@ FETCH_ROUND_WAIT = max(0, int(os.environ.get("FETCH_ROUND_WAIT", "240")))
 
 REDDIT_CLIENT_ID = os.environ.get("REDDIT_CLIENT_ID", "").strip()
 REDDIT_CLIENT_SECRET = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+
+# RedListen: a Reddit-shaped data API (same paths/response format). Free
+# tier is 1,000 requests/month; this bot needs ~3 per run. Optional — when
+# the secret is absent the layer is skipped and Google News takes over.
+REDLISTEN_API_KEY = os.environ.get("REDLISTEN_API_KEY", "").strip()
+REDLISTEN_BASE = "https://api.redlisten.com"
+
+# Google News RSS: the only remaining live, no-auth, no-IP-block window
+# onto Reddit's daily top posts (Google indexes the popular posts of each
+# subreddit within hours). Gives titles only — posts from this source are
+# published without the stats line and without a preview image.
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
 
 USER_AGENT = (
     "DailyScienceSpaceBot/1.0 (GitHub Actions cron; "
@@ -199,6 +220,171 @@ def fetch_via_oauth() -> list:
     except (requests.RequestException, ValueError) as exc:
         log.warning("OAuth fetch failed: %s", exc)
     return []
+
+
+def fetch_via_redlisten() -> list:
+    """
+    Reddit-shaped data API served by RedListen (api.redlisten.com).
+
+    Same paths and response format as Reddit's own API (/r/{sub}/top.json
+    → {data: {children: [...]}}), so the standard normalization applies and
+    posts carry REAL scores, comment counts and preview images. Requires the
+    free REDLISTEN_API_KEY (free tier: 1,000 requests/month; this bot uses
+    ~90). Skipped silently when the key is not configured.
+    """
+    if not REDLISTEN_API_KEY:
+        return []
+    multisub = "+".join(SUBREDDITS)
+    for attempt in (1, 2):
+        try:
+            resp = requests.get(
+                f"{REDLISTEN_BASE}/r/{multisub}/top.json",
+                headers={"User-Agent": USER_AGENT,
+                         "Accept": "application/json",
+                         "Authorization": f"Bearer {REDLISTEN_API_KEY}"},
+                params={"t": "day", "limit": "25"},
+                timeout=(20, 60),
+            )
+            if resp.status_code == 429 and attempt == 1:
+                wait = int(resp.headers.get("x-ratelimit-reset") or 30) or 30
+                log.info("RedListen 429 — waiting %ds", wait)
+                time.sleep(min(wait, 60))
+                continue
+            if resp.status_code != 200:
+                log.warning("RedListen returned HTTP %s", resp.status_code)
+                return []
+            children = (resp.json().get("data") or {}).get("children")
+            if isinstance(children, list):
+                log.info("Fetched via RedListen API (%d posts)", len(children))
+                return _from_reddit_children(children)
+            log.warning("RedListen response shape unexpected")
+            return []
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("RedListen fetch failed: %s", exc)
+            return []
+    return []
+
+
+# --- Google News Reddit index ---------------------------------------------- #
+
+_GN_TITLE_SUFFIX_RE = re.compile(r"\s*[-\u2013\u2014]\s*Reddit\s*$", re.I)
+# Beginner chatter / help-seeking titles that Google News indexes from the
+# hobbyist subreddits (r/astronomy is full of them). Top posts of the day
+# never look like this.
+_GN_JUNK_RE = re.compile(
+    r"^(hey|hi|hello|new to (the|this)|help|question|what is|what's|whats|"
+    r"how do|how can|how to|can someone|could someone|just subscribed|"
+    r"first post|beginner|noob|advice|recommend|which .*(should|buy)|"
+    r"why (is|do|does|are|can)|is (this|it) (a|an|the|normal)|any (tips|help)|"
+    r"what's this)\b", re.I)
+
+
+def _gnews_clean_title(title: str) -> str:
+    """Strip Google News' " - Reddit" suffix."""
+    return _GN_TITLE_SUFFIX_RE.sub("", (title or "").strip()).strip()
+
+
+def _gnews_is_junk(title: str) -> bool:
+    """Quality gate: drop beginner questions and one-liners."""
+    if len(title) < 30 or len(title.split()) < 5:
+        return True
+    return bool(_GN_JUNK_RE.search(title))
+
+
+def _gn_post_id(sub: str, title: str) -> str:
+    """Stable pseudo-id for a Google-News-sourced post (duplicate guard).
+
+    Google News article links are encoded (AU_yqL…, not decodable offline),
+    so the id is derived from subreddit + normalized title instead. The
+    `gn_` prefix guarantees it can never collide with a real Reddit post id
+    from the other sources.
+    """
+    norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    return "gn_" + hashlib.md5(f"{sub}:{norm}".encode()).hexdigest()[:12]
+
+
+def _parse_gnews_rss(xml_text: str, sub: str) -> list:
+    """Normalize a Google News RSS feed into reddit-children-like dicts."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    posts = []
+    for idx, item in enumerate(root.iter("item")):
+        title = _gnews_clean_title(item.findtext("title") or "")
+        if not title or _gnews_is_junk(title):
+            continue
+        posts.append({
+            "id": _gn_post_id(sub, title),
+            "title": title,
+            "subreddit": sub,
+            # feed position ≈ importance; used for ranking only — the stats
+            # line is suppressed for Google News posts (real numbers are
+            # unknown, and fake numbers must never reach the channel)
+            "score": 100000 - idx * 100,
+            "num_comments": 0,
+            "selftext": "",
+            "stickied": False,
+            "over_18": False,
+            "no_stats": True,
+        })
+    return posts
+
+
+def fetch_via_google_news() -> list:
+    """
+    The Google News Reddit index — the last free, no-auth window onto the
+    day's Reddit top posts that works from datacenter IPs.
+
+    Reddit killed RSS (2026-11-13), blocks logged-out JSON from datacenter
+    IPs, and the archive mirrors (Arctic-Shift, PullPush) lost ingestion in
+    December 2026. Google News, however, indexes the popular posts of each
+    subreddit within hours and its RSS endpoint has no IP restrictions.
+    Posts from this source carry the real title and subreddit but no
+    score/comment numbers and no preview image — the stats line is
+    suppressed (exactly like the old RSS layer) and the post is text-only.
+    """
+    posts, seen_titles = [], set()
+    for sub in SUBREDDITS:
+        data = []
+        for attempt in (1, 2, 3):
+            try:
+                resp = requests.get(
+                    GOOGLE_NEWS_RSS,
+                    params={"q": f"site:reddit.com/r/{sub} when:1d",
+                            "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                    headers={"User-Agent": RSS_UA,
+                             "Accept": "application/rss+xml, application/xml"},
+                    timeout=(20, 60),
+                )
+                if resp.status_code == 200:
+                    data = _parse_gnews_rss(resp.text, sub)
+                    break
+                if resp.status_code == 429 and attempt < 3:
+                    time.sleep(20 * attempt)
+                    continue
+                log.warning("Google News returned HTTP %s for r/%s",
+                            resp.status_code, sub)
+                break
+            except (requests.RequestException, ValueError) as exc:
+                log.warning("Google News failed for r/%s: %s", sub, exc)
+                break
+        kept = 0
+        for post in data:
+            # the same story can be indexed under two subreddits — keep the
+            # first occurrence only (title-level de-dup across subs)
+            key = re.sub(r"[^a-z0-9]+", " ", post["title"].lower()).strip()
+            if key in seen_titles:
+                continue
+            seen_titles.add(key)
+            posts.append(post)
+            kept += 1
+        if kept:
+            log.info("Google News r/%s: %d posts", sub, kept)
+        time.sleep(5)  # gentle pacing
+    if not posts:
+        log.warning("Google News returned no posts at all")
+    return posts
 
 
 def fetch_via_arctic_shift() -> list:
@@ -380,6 +566,8 @@ def fetch_reddit_posts() -> list:
     sources = (
         (fetch_via_public_json, "public JSON"),
         (fetch_via_oauth, "OAuth"),
+        (fetch_via_redlisten, "RedListen"),
+        (fetch_via_google_news, "Google News Reddit index"),
         (fetch_via_arctic_shift, "Arctic-Shift mirror"),
         (fetch_via_pullpush, "PullPush mirror"),
         (fetch_via_rss, "Reddit RSS feed"),
@@ -387,6 +575,8 @@ def fetch_reddit_posts() -> list:
     for rnd in range(1, FETCH_ROUNDS + 1):
         for fetcher, label in sources:
             if fetcher is fetch_via_oauth and not (REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET):
+                continue
+            if fetcher is fetch_via_redlisten and not REDLISTEN_API_KEY:
                 continue
             try:
                 posts = fetcher()
@@ -404,7 +594,8 @@ def fetch_reddit_posts() -> list:
         "All Reddit data sources failed after %d rounds. Public JSON endpoints "
         "are blocked from datacenter IPs; mirrors may be down. Consider setting "
         "REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (free app from "
-        "reddit.com/prefs/apps) for the official OAuth API, or try again later "
+        "reddit.com/prefs/apps) or REDLISTEN_API_KEY (free key from "
+        "redlisten.com) for a live source, or try again later "
         "if the mirrors recover." % FETCH_ROUNDS
     )
 
@@ -731,6 +922,37 @@ def reddit_report() -> str:
             lines.append(f"rss: HTTP {resp.status_code} — ERROR")
     except Exception as exc:
         lines.append(f"rss: {exc}")
+    try:
+        resp = requests.get(
+            GOOGLE_NEWS_RSS,
+            params={"q": f"site:reddit.com/r/{SUBREDDITS[0]} when:1d",
+                    "hl": "en-US", "gl": "US", "ceid": "US:en"},
+            headers={"User-Agent": RSS_UA}, timeout=(15, 60))
+        if resp.status_code == 200:
+            n = len(_parse_gnews_rss(resp.text, SUBREDDITS[0]))
+            lines.append(f"google-news (r/{SUBREDDITS[0]}): HTTP 200, "
+                         f"items={n} — OK")
+        else:
+            lines.append(f"google-news: HTTP {resp.status_code} — ERROR")
+    except Exception as exc:
+        lines.append(f"google-news: {exc}")
+    if REDLISTEN_API_KEY:
+        try:
+            resp = requests.get(
+                f"{REDLISTEN_BASE}/r/{SUBREDDITS[0]}/top.json",
+                headers={"User-Agent": USER_AGENT,
+                         "Authorization": f"Bearer {REDLISTEN_API_KEY}"},
+                params={"t": "day", "limit": "5"}, timeout=(15, 60))
+            if resp.status_code == 200:
+                n = len((resp.json().get("data") or {}).get("children") or [])
+                lines.append(f"redlisten: HTTP 200, children={n} — OK")
+            else:
+                lines.append(f"redlisten: HTTP {resp.status_code} — ERROR")
+        except Exception as exc:
+            lines.append(f"redlisten: {exc}")
+    else:
+        lines.append("redlisten: key not set (optional; free key at "
+                     "redlisten.com unlocks live scores)")
     lines.append(
         "OAuth credentials: " + ("present" if REDDIT_CLIENT_ID else "not set (optional)")
     )
