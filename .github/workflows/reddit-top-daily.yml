@@ -68,6 +68,7 @@ jobs:
           POSTS_COUNT: "5"
           MIN_SCORE: "50"
           STATE_FILE: state_reddit.json
+          REDLISTEN_API_KEY: ${{ secrets.REDLISTEN_API_KEY }}
           FORCE_POST: ${{ inputs.force || 'false' }}
         run: |
           # Start from the NEWEST pushed state: a queued run's checkout can
