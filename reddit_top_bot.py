@@ -21,8 +21,9 @@ and datacenter IPs get 403 on the JSON endpoints — so the later layers
 are the ones that actually keep the channel alive today):
   1. the public JSON endpoints (www/old/api.reddit.com) — live scores
   2. the official OAuth API, if REDDIT_CLIENT_ID/SECRET are set — live scores
-  3. RedListen (api.redlisten.com) — a Reddit-shaped API mirror, live
-     scores; needs the free REDLISTEN_API_KEY (free tier: 1,000 requests/
+  3. RedListen (api.redlisten.com) — live Reddit data via its Reddit-
+     compatible /search.json (real scores, comment counts and preview
+     images); needs the free REDLISTEN_API_KEY (free tier: 1,000 requests/
      month; this bot uses ~90)
   4. the Google News Reddit index (news.google.com/rss) — live, no key,
      works from any IP; carries today's top/medium posts of each subreddit
@@ -224,44 +225,53 @@ def fetch_via_oauth() -> list:
 
 def fetch_via_redlisten() -> list:
     """
-    Reddit-shaped data API served by RedListen (api.redlisten.com).
+    Live Reddit data served by RedListen (api.redlisten.com).
 
-    Same paths and response format as Reddit's own API (/r/{sub}/top.json
-    → {data: {children: [...]}}), so the standard normalization applies and
-    posts carry REAL scores, comment counts and preview images. Requires the
-    free REDLISTEN_API_KEY (free tier: 1,000 requests/month; this bot uses
-    ~90). Skipped silently when the key is not configured.
+    Uses RedListen's Reddit-compatible full-text search
+    (/search.json?q=subreddit:a OR subreddit:b&t=day&sort=top →
+    {data: {children: [...]}} in Reddit's own listing layout), which gives
+    the day's top posts of our subreddits with REAL scores, comment counts
+    and preview images. (Note: RedListen serves /r/{sub}/new.json but NOT
+    /r/{sub}/top.json — the search path is the one that ranks by score.)
+    Requires the free REDLISTEN_API_KEY (free tier: 1,000 requests/month;
+    this bot uses ~90). Skipped silently when the key is not configured.
     """
     if not REDLISTEN_API_KEY:
         return []
-    multisub = "+".join(SUBREDDITS)
-    for attempt in (1, 2):
-        try:
-            resp = requests.get(
-                f"{REDLISTEN_BASE}/r/{multisub}/top.json",
-                headers={"User-Agent": USER_AGENT,
-                         "Accept": "application/json",
-                         "Authorization": f"Bearer {REDLISTEN_API_KEY}"},
-                params={"t": "day", "limit": "25"},
-                timeout=(20, 60),
-            )
-            if resp.status_code == 429 and attempt == 1:
-                wait = int(resp.headers.get("x-ratelimit-reset") or 30) or 30
-                log.info("RedListen 429 — waiting %ds", wait)
-                time.sleep(min(wait, 60))
-                continue
-            if resp.status_code != 200:
-                log.warning("RedListen returned HTTP %s", resp.status_code)
+    headers = {"User-Agent": USER_AGENT,
+               "Accept": "application/json",
+               "Authorization": f"Bearer {REDLISTEN_API_KEY}"}
+    # one combined query, then a per-subreddit fallback for defensive robustness
+    queries = [" OR ".join(f"subreddit:{s}" for s in SUBREDDITS)] + \
+              [f"subreddit:{s}" for s in SUBREDDITS]
+    for q in queries:
+        for attempt in (1, 2):
+            try:
+                resp = requests.get(
+                    f"{REDLISTEN_BASE}/search.json",
+                    headers=headers,
+                    params={"q": q, "t": "day", "sort": "top", "limit": "25"},
+                    timeout=(20, 60),
+                )
+                if resp.status_code == 429 and attempt == 1:
+                    wait = int(resp.headers.get("retry-after") or
+                               resp.headers.get("x-ratelimit-reset") or 30) or 30
+                    log.info("RedListen 429 — waiting %ds", wait)
+                    time.sleep(min(wait, 60))
+                    continue
+                if resp.status_code != 200:
+                    log.warning("RedListen returned HTTP %s (q=%s)",
+                                resp.status_code, q[:60])
+                    return []
+                children = (resp.json().get("data") or {}).get("children")
+                if isinstance(children, list) and children:
+                    log.info("Fetched via RedListen API (%d posts, q=%s)",
+                             len(children), q[:60])
+                    return _from_reddit_children(children)
+                break  # empty result → try the next query (per-sub fallback)
+            except (requests.RequestException, ValueError) as exc:
+                log.warning("RedListen fetch failed: %s", exc)
                 return []
-            children = (resp.json().get("data") or {}).get("children")
-            if isinstance(children, list):
-                log.info("Fetched via RedListen API (%d posts)", len(children))
-                return _from_reddit_children(children)
-            log.warning("RedListen response shape unexpected")
-            return []
-        except (requests.RequestException, ValueError) as exc:
-            log.warning("RedListen fetch failed: %s", exc)
-            return []
     return []
 
 
@@ -604,8 +614,22 @@ def fetch_reddit_posts() -> list:
 #  Post selection                                                               #
 # --------------------------------------------------------------------------- #
 
-def pick_posts(posts: list, posted_ids: set) -> list:
-    """Filter, de-duplicate and rank raw post dicts; return the best posts."""
+def _norm_title(title: str) -> str:
+    """Normalize an English title for cross-source duplicate matching."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).split())
+
+
+def pick_posts(posts: list, posted_ids: set,
+               posted_titles: set = frozenset()) -> list:
+    """
+    Filter, de-duplicate and rank raw post dicts; return the best posts.
+
+    posted_titles holds normalized titles of recently published posts — a
+    second, source-independent duplicate guard. Reddit post ids differ per
+    source family (real ids vs the gn_/rss pseudo-ids), so id-based dedup
+    alone would let the same story slip through whenever the source chain
+    switches families; matching titles catches those too.
+    """
     picked, seen = [], set()
     for d in posts:
         if not isinstance(d, dict):
@@ -622,6 +646,8 @@ def pick_posts(posts: list, posted_ids: set) -> list:
         if not pid or pid in posted_ids or pid in seen:
             continue
         seen.add(pid)
+        if _norm_title(d.get("title") or "") in posted_titles:
+            continue  # same story already published via another source
 
         image_url = None
         try:
@@ -841,19 +867,26 @@ def load_state() -> dict:
         return {}
 
 
-def mark_posted(pid: str, day: str) -> None:
+def mark_posted(pid: str, day: str, title: str = "") -> None:
     """
-    Record one published post: append the id (never repost it) and bump the
-    daily counter (the backup run tops up whatever is missing of POSTS_COUNT).
+    Record one published post: append the id and its normalized title (never
+    repost the same story, whatever source it came from) and bump the daily
+    counter (the backup run tops up whatever is missing of POSTS_COUNT).
     """
     state = load_state()
     posted = [p for p in state.get("posted_ids", []) if isinstance(p, str)]
     if pid not in posted:
         posted.append(pid)
     posted = posted[-150:]  # remember the last 150 posts
+    titles = [t for t in state.get("posted_titles", []) if isinstance(t, str)]
+    norm = _norm_title(title)
+    if norm and norm not in titles:
+        titles.append(norm)
+    titles = titles[-150:]
     count = state.get("posts_today") or 0 if state.get("day") == day else 0
     state.update({
         "posted_ids": posted,
+        "posted_titles": titles,
         "day": day,
         "posts_today": int(count) + 1,
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -939,10 +972,11 @@ def reddit_report() -> str:
     if REDLISTEN_API_KEY:
         try:
             resp = requests.get(
-                f"{REDLISTEN_BASE}/r/{SUBREDDITS[0]}/top.json",
+                f"{REDLISTEN_BASE}/search.json",
                 headers={"User-Agent": USER_AGENT,
                          "Authorization": f"Bearer {REDLISTEN_API_KEY}"},
-                params={"t": "day", "limit": "5"}, timeout=(15, 60))
+                params={"q": f"subreddit:{SUBREDDITS[0]}", "t": "day",
+                        "sort": "top", "limit": "5"}, timeout=(15, 60))
             if resp.status_code == 200:
                 n = len((resp.json().get("data") or {}).get("children") or [])
                 lines.append(f"redlisten: HTTP 200, children={n} — OK")
@@ -952,7 +986,7 @@ def reddit_report() -> str:
             lines.append(f"redlisten: {exc}")
     else:
         lines.append("redlisten: key not set (optional; free key at "
-                     "redlisten.com unlocks live scores)")
+                     "redlisten.com unlocks live scores and images)")
     lines.append(
         "OAuth credentials: " + ("present" if REDDIT_CLIENT_ID else "not set (optional)")
     )
@@ -1005,10 +1039,12 @@ def main() -> int:
         return 0
 
     posted_ids = set(state.get("posted_ids", [])) if not force else set()
+    posted_titles = set(state.get("posted_titles", [])) if not force else set()
     if posted_ids:
-        log.info("Duplicate protection active: %d recently posted ids", len(posted_ids))
+        log.info("Duplicate protection active: %d ids, %d titles",
+                 len(posted_ids), len(posted_titles))
 
-    posts = pick_posts(fetch_reddit_posts(), posted_ids)
+    posts = pick_posts(fetch_reddit_posts(), posted_ids, posted_titles)
     posts = posts[:POSTS_COUNT] if force else posts[:remaining]
     if not posts:
         log.info("No new qualifying Reddit posts today — nothing to do.")
@@ -1047,7 +1083,7 @@ def main() -> int:
         else:
             for chunk in split_text(build_post_text(post, translation)):
                 send_message(chunk)
-        mark_posted(post["id"], today)
+        mark_posted(post["id"], today, post["title"])
         posted_count += 1
         time.sleep(8)  # pacing: qwen's output-token limit needs breathing room
 
