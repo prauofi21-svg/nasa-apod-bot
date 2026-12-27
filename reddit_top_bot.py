@@ -661,6 +661,26 @@ def pick_posts(posts: list, posted_ids: set,
             url = d.get("url") or ""
             if url.startswith("https://i.redd.it/") and _IMAGE_EXT_RE.search(url):
                 image_url = url
+        if not image_url:
+            # Reddit gallery posts (url = reddit.com/gallery/...): those carry
+            # NO preview.images at all — take the first valid image's
+            # full-size source from media_metadata instead (s.u is a plain
+            # i.redd.it URL; fall back to its largest p-variant preview).
+            # 2026-12-27: the day's top r/astronomy post (7k+ score, an
+            # analemma photo) went out text-only because of this gap.
+            gallery_items = ((d.get("gallery_data") or {}).get("items")) or []
+            metadata = d.get("media_metadata") or {}
+            for item in gallery_items:
+                meta = metadata.get(item.get("media_id")) or {}
+                if meta.get("status") != "valid" or meta.get("e") != "Image":
+                    continue  # deleted entries / animated GIFs (not sendPhoto-safe)
+                src = meta.get("s") or {}
+                u = html_mod.unescape(str(src.get("u") or src.get("gif") or ""))
+                if not u and meta.get("p"):
+                    u = html_mod.unescape(str((meta["p"][-1] or {}).get("u") or ""))
+                if u.startswith("http") and _IMAGE_EXT_RE.search(u):
+                    image_url = u
+                    break
 
         picked.append({
             "id": pid,
