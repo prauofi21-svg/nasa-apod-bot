@@ -759,9 +759,13 @@ def scrape_apod_web(date: str | None = None) -> dict | None:
     og = (re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]*)"', txt)
           or re.search(r"<title>(.*?)</title>", txt, re.S))
     og_title = html.unescape(og.group(1)).strip() if og else ""
+    # 2026-12-27: NASA switched the date<->title separator to ":" for some
+    # days ("APOD: 2026 December 27: Geminid Meteors over ... - NASA
+    # Science"), which the old [-–]-only class rejected and the whole web
+    # recovery bailed out while the API was down (HTTP 503). Accept both.
     m = re.search(
         r"APOD:\s*(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)"
-        r"\s*[-\u2013]\s*(.+?)\s*(?:-\s*NASA Science)?\s*$",
+        r"\s*[-:\u2013]\s*(.+?)\s*(?:-\s*NASA Science)?\s*$",
         og_title,
     )
     if not m:
