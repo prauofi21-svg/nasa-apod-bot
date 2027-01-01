@@ -602,7 +602,15 @@ def _web_get(session, url, validate=None, tries=4):
 def _is_apod_article(resp) -> bool:
     m = re.search(r"<title>(.*?)</title>", resp.text, re.S)
     title = html.unescape(m.group(1)).strip() if m else ""
-    return "APOD:" in title and "Page not found" not in title
+    if "Page not found" in title:
+        return False
+    # 2027-01-01: the separator after "APOD" changed from ":" to "-"
+    # ("APOD - 2027 January 1: ..."), so the literal "APOD:" check began
+    # rejecting the REAL article page as a soft-404 and every web-recovery
+    # retry failed while the API itself was down (HTTP 503) — a postless
+    # day. Accept "APOD" with ANY (or no) separator; the og:title parser
+    # below stays the authoritative gate.
+    return bool(re.search(r"\bAPOD\b", title))
 
 
 def _apod_slug_date(href: str) -> str | None:
@@ -763,9 +771,15 @@ def scrape_apod_web(date: str | None = None) -> dict | None:
     # days ("APOD: 2026 December 27: Geminid Meteors over ... - NASA
     # Science"), which the old [-–]-only class rejected and the whole web
     # recovery bailed out while the API was down (HTTP 503). Accept both.
+    # 2027-01-01: the separator AFTER "APOD" changed too — "APOD: 2026
+    # December 27: ..." became "APOD - 2027 January 1: ...". Both separators
+    # (APOD↔date and date↔title) are now optional and accept ":", "-",
+    # or an en-dash, so another cosmetic tweak can never again kill the
+    # recovery path while the API is down.
     m = re.search(
-        r"APOD:\s*(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)"
-        r"\s*[-:\u2013]\s*(.+?)\s*(?:-\s*NASA Science)?\s*$",
+        r"APOD\s*(?:[-:\u2013]\s*)?"
+        r"(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)\s+(\d{1,4}|[A-Za-z]+)"
+        r"\s*(?:[-:\u2013]\s*)?(.+?)\s*(?:-\s*NASA Science)?\s*$",
         og_title,
     )
     if not m:
